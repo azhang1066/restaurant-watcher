@@ -354,7 +354,7 @@ def _owned(user_id: int | None) -> tuple[str, tuple]:
 
 def add_restaurant(name: str, place_id: str, address: str | None = None,
                    maps_url: str | None = None, verified: bool = False,
-                   user_id: int | None = None) -> None:
+                   user_id: int | None = None, business_status: str | None = None) -> None:
     """Insert a restaurant into `user_id`'s list, ignoring the insert if that
     list already has its place_id.
 
@@ -363,13 +363,20 @@ def add_restaurant(name: str, place_id: str, address: str | None = None,
     defaults to False because the other caller, seed.py, resolves a whole
     file of names with nobody looking; those rows get asked about before
     they're ever checked (see main.run_check).
+
+    `business_status` is the status the lookup already saw, when it asked
+    (the add-by-link flow does). Without it the row starts as OPERATIONAL, so
+    a place added while temporarily closed would alert as a fresh closure on
+    its first check. last_checked_at stays empty either way: no check ran.
     """
     with get_conn() as conn:
         conn.execute(
             """INSERT OR IGNORE INTO restaurants
-                   (name, place_id, address, maps_url, verified_at, user_id)
-               VALUES (?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?)""",
-            (name, place_id, address, maps_url, int(bool(verified)), user_id),
+                   (name, place_id, address, maps_url, verified_at, user_id, business_status)
+               VALUES (?, ?, ?, ?, CASE WHEN ? THEN CURRENT_TIMESTAMP END, ?,
+                       COALESCE(?, ?))""",
+            (name, place_id, address, maps_url, int(bool(verified)), user_id,
+             business_status, OPERATIONAL),
         )
 
 

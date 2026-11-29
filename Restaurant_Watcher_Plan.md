@@ -19,7 +19,8 @@ Flat layout, one module per role:
 | `main.py` | The weekly run: lock, retry pending alerts, check each verified restaurant, housekeeping, monitor ping. Also the scheduler. |
 | `checker.py` | `check_one()` — one restaurant's whole check; used by the scheduler and the dashboard's Check-now. |
 | `db.py` | Schema, versioned migrations, all SQL. Also the small `meta`, `pending_adds` and `api_calls` (spend budget) tables. |
-| `places_client.py` | Google Places API (New): text search, status poll, typed errors. |
+| `places_client.py` | Google Places API (New): text search, status poll, link lookups, typed errors. |
+| `maps_link.py` | Reads a pasted Google Maps link (short links expanded to Google hosts only) and decides whether the place is a trackable restaurant or store. |
 | `closure_checker.py` | Claude + web search "closing soon" judgment. Raises when it can't read a verdict. |
 | `notifier.py` | ntfy + optional SMTP, healthcheck ping. |
 | `app.py`, `templates/`, `static/` | Flask dashboard. `static/app.js` holds the delete confirm and the lock-on-submit for POST forms. |
@@ -72,6 +73,12 @@ Flat layout, one module per role:
 
 - **Google Places (New).** `places:searchText` (seed + add form; sends `includedType: restaurant` plus an optional
   `SEARCH_BIAS_LAT/LNG/RADIUS_M` location bias) and `GET /places/{id}` (every run).
+  The add-by-link form (`maps_link.py`) makes one of two calls. A link with a place id gets Place
+  Details. Any other link gets a Text Search for the link's name, biased to its pin, with no
+  `includedType` so stores count, and only the result whose `googleMapsUri` CID matches the link
+  is accepted. Both calls ask for `businessStatus,types,primaryType` on top of the name-search
+  fields. These are believed to bill at no more than the Pro tier; confirm that against Google's
+  field→SKU table before relying on it.
   The status field mask stays at `id,businessStatus,displayName` on purpose — adding rating, hours
   and the like moves the whole call to the Enterprise SKU. 404 → `PlaceNotFound`; 401/403 →
   `PlacesAuthError` (aborts the run); an unknown status value is stored as `UNSPECIFIED`.

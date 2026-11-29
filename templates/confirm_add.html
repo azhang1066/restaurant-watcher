@@ -4,9 +4,14 @@
 
 {% block content %}
   <h1>Is this the right place?</h1>
-  <p class="sub">Google's best match for &ldquo;{{ candidate.query }}&rdquo;. Text Search
-    always answers with exactly one guess, right or wrong &mdash; and a wrong one looks
-    identical to a right one once it's being watched. Check the address.</p>
+  {% if candidate.from_link %}
+    <p class="sub">The place your Google Maps link points to. Check the name and
+      address before you track it.</p>
+  {% else %}
+    <p class="sub">Google's best match for &ldquo;{{ candidate.query }}&rdquo;. Text Search
+      always answers with exactly one guess, right or wrong &mdash; and a wrong one looks
+      identical to a right one once it's being watched. Check the address.</p>
+  {% endif %}
 
   <div class="card pad">
     <p class="name tight-p">{{ candidate.name }}</p>
@@ -21,15 +26,26 @@
     {% endif %}
   </div>
 
+  {% if temporarily_closed %}
+    {#- Allowed on purpose: watching a temporarily closed place is how you hear
+        whether it reopens or closes for good. -#}
+    <ul class="flashes mt-xl">
+      <li class="warn">Google currently lists this as temporarily closed. You'll be
+        alerted if that changes to permanently closed.</li>
+    </ul>
+  {% endif %}
+
   <form class="mt-xl" method="post" action="{{ url_for('add_commit') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     {#- The place_id is posted back only so the server can check this form is
         the one it handed out; the row itself is built from the session copy. -#}
     <input type="hidden" name="place_id" value="{{ candidate.place_id }}">
-    <button class="action" type="submit">Track this restaurant</button>
+    <button class="action" type="submit">Track this {{ "place" if candidate.from_link else "restaurant" }}</button>
     <a class="small ml-s" href="{{ url_for('index') }}">Cancel</a>
   </form>
 
-  <p class="sub small mt-xl">Not it? Cancel and search again with a
-    street or neighborhood &mdash; that's what narrows it down.</p>
+  {% if not candidate.from_link %}
+    <p class="sub small mt-xl">Not it? Cancel and search again with a
+      street or neighborhood &mdash; that's what narrows it down.</p>
+  {% endif %}
 {% endblock %}

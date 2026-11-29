@@ -192,6 +192,24 @@ Searching for something already tracked takes you to its row rather than
 adding a duplicate -- including when it's archived, which is how you'd
 rediscover that a place reopened.
 
+#### From a Google Maps link
+
+The second box takes a link copied from Google Maps (Share → Copy link, or the
+address bar). It takes `maps.app.goo.gl` short links as well as full
+`google.com/maps/place/...` links. The link already names one exact place, so
+there's no guessing. The server looks it up and accepts only the result whose
+Maps ID (CID) matches the link. It also takes **stores**, not just restaurants.
+You still confirm on the same page before anything is tracked.
+
+It refuses the link, and says why, when the link is a directions link, a
+search or a dropped pin, or when the place is permanently closed, an address
+or area rather than a business, or neither a restaurant nor a store (a park,
+say). A temporarily closed place is allowed: the confirm page warns you, and
+you're alerted if it closes for good. Reading the link is free, even when the
+server has to follow a short link's redirects (only to Google hosts, over
+HTTPS). The lookup itself is one Places call and counts against the same daily
+search budget as a name search.
+
 ### Verifying a restaurant
 
 A name search returns exactly one guess with no confidence beside it, so the

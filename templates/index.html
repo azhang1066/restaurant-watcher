@@ -84,6 +84,20 @@
     </p>
   </form>
 
+  {#- The other way in: a pasted Maps link names one exact place, and may be a
+      store as well as a restaurant. Same budget, same confirm page. -#}
+  <form class="add card" method="post" action="{{ url_for('add_from_link') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <input class="text" type="text" name="maps_url" required inputmode="url"
+           maxlength="{{ max_link_chars }}"
+           placeholder="Or paste a Google Maps link" aria-label="Google Maps link">
+    <button class="action" type="submit">Look up</button>
+    <p class="muted small full-row">
+      Restaurants and stores that aren't permanently closed &mdash; one paid lookup
+      per click. You'll confirm the place before anything gets tracked.
+    </p>
+  </form>
+
   <form class="filter" method="get" action="{{ url_for('index') }}">
     <input class="text" type="search" name="find" value="{{ find }}"
            maxlength="{{ max_query_chars }}" placeholder="Filter by name or address"

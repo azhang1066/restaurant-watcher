@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from config import env_float, env_str
 from http_session import retrying_session
+from maps_link import cid_of
 from statuses import ALL_STATUSES, OPERATIONAL, UNSPECIFIED
 
 logger = logging.getLogger(__name__)
@@ -85,13 +86,69 @@ def find_place_id(name: str, address_hint: str = "") -> dict | None:
     return places[0] if places else None
 
 
+# What the add-by-link lookups ask for. `businessStatus`, `types` and
+# `primaryType` are there to judge the place before it's offered
+# (maps_link.check_eligible). Like displayName/formattedAddress/googleMapsUri
+# they bill at no higher than the Pro tier of Text Search and Place Details,
+# so a lookup costs what a name search does. Nothing here may reach the
+# Enterprise tier (rating, hours, phone, website...).
+_LINK_FIELDS = ("id", "displayName", "formattedAddress", "googleMapsUri",
+                "businessStatus", "types", "primaryType")
+
+# How far from the link's pin a match may be. A bias, so it ranks rather
+# than filters -- the CID comparison is what actually decides.
+LINK_BIAS_RADIUS_M = 250.0
+LINK_SEARCH_RESULTS = 5
+
+
+def get_place(place_id: str) -> dict:
+    """Place Details for a link that carried a place id. 404 → PlaceNotFound."""
+    url = f"{PLACES_BASE}/places/{quote(place_id, safe='')}"
+    headers = {"X-Goog-Api-Key": _api_key(), "X-Goog-FieldMask": ",".join(_LINK_FIELDS)}
+    resp = _session.get(url, headers=headers, timeout=15)
+    if resp.status_code == 404:
+        raise PlaceNotFound(place_id)
+    _raise_for_status(resp)
+    return resp.json()
+
+
+def find_place_from_link(name: str, lat: float | None, lng: float | None,
+                         cid: int | None) -> dict | None:
+    """The place a Maps link names, found by Text Search for its name around
+    its pin.
+
+    No `includedType`: a link may be to a store, and the type is judged
+    afterwards. With a CID (almost every link has one), only the result whose
+    `googleMapsUri` carries that CID counts -- so this answers with the
+    link's own place or None, never a nearby namesake. Without one, the top
+    result, which the confirm page then shows for a yes.
+    """
+    url = f"{PLACES_BASE}/places:searchText"
+    headers = {
+        "Content-Type": "application/json",
+        "X-Goog-Api-Key": _api_key(),
+        "X-Goog-FieldMask": ",".join(f"places.{f}" for f in _LINK_FIELDS),
+    }
+    body: dict = {"textQuery": name, "pageSize": LINK_SEARCH_RESULTS}
+    if lat is not None and lng is not None:
+        body["locationBias"] = {"circle": {"center": {"latitude": lat, "longitude": lng},
+                                           "radius": LINK_BIAS_RADIUS_M}}
+    resp = _session.post(url, headers=headers, json=body, timeout=15)
+    _raise_for_status(resp)
+    places = resp.json().get("places", [])
+    if cid is None:
+        return places[0] if places else None
+    return next((p for p in places if cid_of(p.get("googleMapsUri")) == cid), None)
+
+
 def place_summary(place: dict, fallback_name: str = "") -> dict:
     """Flatten a Text Search result into the fields db.add_restaurant() takes.
 
-    Shared by seed.py and the dashboard's add flow so the two can't disagree
+    Shared by seed.py and the dashboard's add flows so they can't disagree
     about what gets stored -- `displayName` is Google's canonical name for
     the place ("Lilia" for a query of "lilia brooklyn"), with the text the
-    caller searched for as the fallback if the field is missing.
+    caller searched for as the fallback if the field is missing. Exactly
+    add_restaurant()'s parameters, because seed.py splats it straight in.
     """
     return {
         "name": (place.get("displayName") or {}).get("text") or fallback_name,
@@ -99,6 +156,22 @@ def place_summary(place: dict, fallback_name: str = "") -> dict:
         "address": place.get("formattedAddress"),
         "maps_url": place.get("googleMapsUri"),
     }
+
+
+def link_summary(place: dict) -> dict:
+    """place_summary() plus what maps_link.check_eligible() judges, for a
+    result of get_place() / find_place_from_link().
+
+    `status` is None when Places sent no businessStatus (an address or an
+    area has none), and an unknown value becomes UNSPECIFIED, as in
+    get_business_status(). The extra keys are for the confirm page only.
+    """
+    status = place.get("businessStatus")
+    if status is not None and status not in ALL_STATUSES:
+        status = UNSPECIFIED
+    return dict(place_summary(place), status=status,
+                types=list(place.get("types") or []),
+                primary_type=place.get("primaryType"))
 
 
 def get_business_status(place_id: str) -> str:

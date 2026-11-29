@@ -1,9 +1,9 @@
-"""Tests for the one part of places_client.py that isn't an HTTP call.
+"""Tests for places_client.py.
 
 `place_summary()` is shared by seed.py and the dashboard's add flow, so it
 decides what actually lands in the `restaurants` row in both. The HTTP
-functions around it stay untested on purpose -- they're a request and a
-field mask, and faking `requests` would only assert the mock.
+functions are tested only where they decide something: error mapping, what
+the search body asks for, and which add-by-link result counts as the link's.
 """
 import pytest
 
@@ -175,3 +175,86 @@ def test_an_incomplete_or_invalid_bias_is_ignored(monkeypatch, lat, lng):
         monkeypatch.setenv("SEARCH_BIAS_LNG", lng)
 
     assert "locationBias" not in _search_body(monkeypatch)
+
+
+# --- add-by-link lookups ----------------------------------------------
+
+def _link_search(monkeypatch, places, cid=None, lat=40.7, lng=-73.9):
+    """Run find_place_from_link() against a faked Text Search answering
+    `places`; returns (result, posted body, field mask)."""
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "k")
+    sent: dict = {}
+
+    def _post(url, headers=None, json=None, **kw):
+        sent.update(body=json, mask=headers["X-Goog-FieldMask"])
+        return _Resp(200, {"places": places})
+
+    monkeypatch.setattr(places_client._session, "post", _post)
+    result = places_client.find_place_from_link("Lilia", lat, lng, cid)
+    return result, sent["body"], sent["mask"]
+
+
+def _hit(place_id, cid):
+    return {"id": place_id, "googleMapsUri": f"https://maps.google.com/?cid={cid}"}
+
+
+def test_link_search_takes_the_result_with_the_links_cid(monkeypatch):
+    """A namesake ranked first must not win: the CID is the link's place."""
+    result, _, _ = _link_search(monkeypatch, [_hit("other-lilia", 1), _hit("lilia", 2)], cid=2)
+
+    assert result["id"] == "lilia"
+
+
+def test_link_search_with_no_cid_match_finds_nothing(monkeypatch):
+    result, _, _ = _link_search(monkeypatch, [_hit("other-lilia", 1)], cid=2)
+
+    assert result is None
+
+
+def test_link_search_without_a_cid_takes_the_top_result(monkeypatch):
+    result, _, _ = _link_search(monkeypatch, [_hit("a", 1), _hit("b", 2)])
+
+    assert result["id"] == "a"
+
+
+def test_link_search_allows_stores_and_biases_to_the_pin(monkeypatch):
+    _, body, mask = _link_search(monkeypatch, [])
+
+    assert "includedType" not in body
+    assert body["locationBias"]["circle"]["center"] == {"latitude": 40.7, "longitude": -73.9}
+    assert body["locationBias"]["circle"]["radius"] == places_client.LINK_BIAS_RADIUS_M
+    assert "places.businessStatus" in mask and "places.types" in mask
+
+
+def test_link_search_without_coordinates_sends_no_bias(monkeypatch):
+    _, body, _ = _link_search(monkeypatch, [], lat=None, lng=None)
+
+    assert "locationBias" not in body
+
+
+def test_get_place_404_is_place_not_found(monkeypatch):
+    monkeypatch.setenv("GOOGLE_PLACES_API_KEY", "k")
+    monkeypatch.setattr(places_client._session, "get", lambda *a, **kw: _Resp(404))
+
+    with pytest.raises(PlaceNotFound):
+        places_client.get_place("gone")
+
+
+def test_link_summary_adds_status_and_types():
+    fields = places_client.link_summary({
+        "id": "p", "displayName": {"text": "Lilia"}, "businessStatus": "CLOSED_TEMPORARILY",
+        "types": ["restaurant"], "primaryType": "restaurant"})
+
+    assert fields["status"] == "CLOSED_TEMPORARILY"
+    assert fields["types"] == ["restaurant"]
+    assert fields["primary_type"] == "restaurant"
+
+
+def test_link_summary_keeps_a_missing_status_missing():
+    """No businessStatus is how an address reads -- not "open"."""
+    assert places_client.link_summary({"id": "p"})["status"] is None
+
+
+def test_link_summary_maps_an_unknown_status_to_unspecified():
+    assert places_client.link_summary({"id": "p", "businessStatus": "NEW"})["status"] \
+        == "BUSINESS_STATUS_UNSPECIFIED"

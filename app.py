@@ -12,6 +12,8 @@
     /restaurant/<id>/delete      GET: ask first, POST: stop watching it --
                                  delete row + history
     /add                         POST: search Google Places for a name
+    /add/link                    POST: look up a pasted Google Maps link
+                                 (restaurants and stores; see maps_link.py)
     /add/confirm                 GET: show the match, POST: track it
 
 Every read goes through `db.py` rather than issuing its own SQL, so the
@@ -123,8 +125,16 @@ from db import (
     verify_restaurant,
     verify_restaurants,
 )
+from maps_link import MAX_LINK_CHARS, BadLink, check_eligible, parse_link
 from notifier import email_configured, send_email_verification, send_password_reset, valid_topic
-from places_client import PlaceNotFound, find_place_id, place_summary
+from places_client import (
+    PlaceNotFound,
+    find_place_from_link,
+    find_place_id,
+    get_place,
+    link_summary,
+    place_summary,
+)
 from statuses import CLOSED_PERMANENTLY, CLOSED_STATUSES, CLOSED_TEMPORARILY, LABELS, OPERATIONAL
 
 logger = logging.getLogger(__name__)
@@ -171,7 +181,7 @@ _STATUS_RANK = {CLOSED_PERMANENTLY: 0, CLOSED_TEMPORARILY: 1, OPERATIONAL: 2}
 SECRET_KEY_FILE = ".dashboard_secret"
 
 # Endpoints that spend money, rate-limited per client IP.
-_SPENDING_ENDPOINTS = frozenset({"add_search", "check_now"})
+_SPENDING_ENDPOINTS = frozenset({"add_search", "add_from_link", "check_now"})
 DEFAULT_ACTIONS_PER_MINUTE = 10
 
 # Tests turn the login off wholesale (conftest); nothing in production does.
@@ -766,6 +776,7 @@ def index():
                            matching=len(matching),
                            stale_after_days=STALE_AFTER_DAYS,
                            max_query_chars=MAX_QUERY_CHARS,
+                           max_link_chars=MAX_LINK_CHARS,
                            # Set when a rejected match bounced back here,
                            # so the box is ready for a narrower query.
                            prefill=(request.args.get("q") or "")[:MAX_QUERY_CHARS])
@@ -1088,7 +1099,13 @@ def add_search():
               "Adding a city or street usually fixes it.", "warn")
         return redirect(url_for("index"))
 
-    candidate = place_summary(place, fallback_name=name)
+    return _offer_candidate(place_summary(place, fallback_name=name), query)
+
+
+def _offer_candidate(candidate: dict, query: str) -> Response:
+    """Stash a looked-up place for the confirm page and send the browser
+    there -- or, for a place already on the list, to its row. Shared by the
+    name search and the link lookup, so both confirm the same way."""
     existing = get_restaurant_by_place_id(candidate["place_id"], _uid())
     if existing is not None:
         # Already known. add_restaurant() would quietly ignore the insert,
@@ -1108,6 +1125,61 @@ def add_search():
     return redirect(url_for("add_confirm"))
 
 
+def add_from_link():
+    """Step 1, from a pasted Google Maps link instead of a name.
+
+    The link is read first, for free (maps_link.parse_link, which may expand
+    a short link), so a typo or a directions link costs nothing. Then one
+    Places call against the same daily search budget: Place Details when the
+    link carries a place id, else a Text Search for its name near its pin
+    that only accepts the result with the link's CID. Restaurants and stores
+    that aren't permanently closed go on to the same confirm page as a name
+    search; anything else comes back with the reason.
+    """
+    raw = (request.form.get("maps_url") or "").strip()
+    try:
+        link = parse_link(raw)
+    except BadLink as error:
+        flash(str(error), "warn")
+        return redirect(url_for("index"))
+
+    if not db.spend_budget("search", env_int("DASHBOARD_SEARCHES_PER_DAY",
+                                             DEFAULT_SEARCHES_PER_DAY)):
+        logger.warning("Daily search limit reached -- refused link %r", raw[:200])
+        flash("Daily limit for searches reached. It frees up as searches age past "
+              "24 hours.", "warn")
+        return redirect(url_for("index"))
+    place: dict | None
+    try:
+        if link.place_id:
+            place = get_place(link.place_id)
+        else:
+            assert link.name is not None  # parse_link never returns neither
+            place = find_place_from_link(link.name, link.lat, link.lng, link.cid)
+    except PlaceNotFound:
+        place = None
+    except Exception:
+        logger.exception("Places lookup failed for link %r", raw[:200])
+        flash("Couldn't reach Google Places just now, so nothing was added. "
+              "Try again in a minute.", "warn")
+        return redirect(url_for("index"))
+
+    if not place:
+        flash("Couldn't find that exact place on Google Places. Try the name search "
+              "instead.", "warn")
+        return redirect(url_for("index"))
+
+    candidate = link_summary(place)
+    reason = check_eligible(candidate)
+    if reason:
+        logger.info("Refused link for %s (place_id=%s): %s",
+                    candidate["name"], candidate["place_id"], reason)
+        flash(reason, "warn")
+        return redirect(url_for("index"))
+    return _offer_candidate(dict(candidate, from_link=True),
+                            link.name or candidate["name"])
+
+
 def add_confirm():
     """Step 2: show the single best guess and make the user agree to it."""
     candidate = _pending_candidate()
@@ -1116,7 +1188,8 @@ def add_confirm():
         # generated key that invalidated the session cookie.
         flash("That search has expired -- run it again.", "warn")
         return redirect(url_for("index"))
-    return render_template("confirm_add.html", candidate=candidate)
+    return render_template("confirm_add.html", candidate=candidate,
+                           temporarily_closed=candidate.get("status") == CLOSED_TEMPORARILY)
 
 
 def add_commit():
@@ -1153,7 +1226,10 @@ def add_commit():
     # be the same question about the same two facts.
     add_restaurant(name=candidate["name"], place_id=candidate["place_id"],
                    address=candidate["address"], maps_url=candidate["maps_url"],
-                   verified=True, user_id=_uid())
+                   verified=True, user_id=_uid(),
+                   # Only a link lookup asked for one. Keeps a temporarily
+                   # closed place from alerting as newly closed on its first check.
+                   business_status=candidate.get("status"))
     _clear_pending()
 
     added = get_restaurant_by_place_id(candidate["place_id"], _uid())
@@ -1190,6 +1266,7 @@ _URLS: list[tuple[str, Callable, tuple[str, ...]]] = [
     ("/verify-selected", verify_selected, ("POST",)),
     ("/restaurant/<int:restaurant_id>/reject", reject, ("POST",)),
     ("/add", add_search, ("POST",)),
+    ("/add/link", add_from_link, ("POST",)),
     ("/add/confirm", add_confirm, ("GET",)),
     ("/add/confirm", add_commit, ("POST",)),
 ]

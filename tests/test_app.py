@@ -632,6 +632,198 @@ def test_index_offers_the_search_form(client):
     assert "one paid search per click" in body
 
 
+# --- adding from a Google Maps link -----------------------------------
+
+LINK = ("https://www.google.com/maps/place/Lilia/@40.7175,-73.9524,17z/data=!4m6!3m5"
+        "!1s0x89c25961a4a3b6a5:0x10!8m2!3d40.71752!4d-73.95221")
+
+
+def _link_place(status="OPERATIONAL", types=("italian_restaurant", "restaurant"),
+                primary_type="italian_restaurant", place_id="place-lilia"):
+    """A Places hit for the add-by-link lookups, with the fields they ask for."""
+    place = dict(_place(place_id=place_id), types=list(types), primaryType=primary_type)
+    if status is not None:
+        place["businessStatus"] = status
+    return place
+
+
+def _patch_link_lookup(monkeypatch, result=_UNSET):
+    """Fake both lookups the link route can make. `result` is a place, None,
+    or an Exception. Returns the calls, which cost money."""
+    calls: list[tuple] = []
+
+    def _answer():
+        if isinstance(result, Exception):
+            raise result
+        return _link_place() if result is _UNSET else result
+
+    def _search(name, lat, lng, cid):
+        calls.append(("search", name, lat, lng, cid))
+        return _answer()
+
+    def _details(place_id):
+        calls.append(("details", place_id))
+        return _answer()
+
+    monkeypatch.setattr(dashboard, "find_place_from_link", _search)
+    monkeypatch.setattr(dashboard, "get_place", _details)
+    return calls
+
+
+def _post_link(client, maps_url, follow_redirects=False):
+    return client.post("/add/link", data={"csrf_token": _csrf(client), "maps_url": maps_url},
+                       follow_redirects=follow_redirects)
+
+
+def test_a_maps_link_goes_to_the_confirm_page(client, monkeypatch):
+    calls = _patch_link_lookup(monkeypatch)
+
+    response = _post_link(client, LINK)
+
+    assert calls == [("search", "Lilia", 40.71752, -73.95221, 16)]
+    assert response.headers["Location"].endswith("/add/confirm")
+    assert _tracked() == []  # looked up, not added
+    body = _text(client.get("/add/confirm"))
+    assert "The place your Google Maps link points to" in body
+    assert "Track this place" in body
+
+
+def test_confirming_a_linked_place_tracks_it_verified(client, monkeypatch):
+    _patch_link_lookup(monkeypatch)
+    _post_link(client, LINK)
+
+    _post_confirm(client, place_id="place-lilia")
+
+    rows = _tracked()
+    assert [r["name"] for r in rows] == ["Lilia"]
+    assert rows[0]["verified_at"] is not None
+    assert rows[0]["last_checked_at"] is None
+
+
+def test_a_place_id_link_uses_place_details(client, monkeypatch):
+    calls = _patch_link_lookup(monkeypatch)
+
+    _post_link(client, "https://www.google.com/maps/place/?q=place_id:ChIJabcdefghijk")
+
+    assert calls == [("details", "ChIJabcdefghijk")]
+
+
+def test_a_store_link_is_accepted(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, _link_place(types=("clothing_store", "store"),
+                                                primary_type="clothing_store"))
+
+    assert _post_link(client, LINK).headers["Location"].endswith("/add/confirm")
+
+
+def test_a_bad_link_says_why_and_spends_nothing(client, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_SEARCHES_PER_DAY", "1")
+    calls = _patch_link_lookup(monkeypatch)
+
+    body = _text(_post_link(client, "https://www.google.com/maps/dir/Home/Lilia",
+                            follow_redirects=True))
+
+    assert calls == []
+    assert "directions link" in body
+    assert db.spend_budget("search", 1)  # the refused link used no budget
+
+
+def test_a_permanently_closed_place_is_refused(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, _link_place(status="CLOSED_PERMANENTLY"))
+
+    body = _text(_post_link(client, LINK, follow_redirects=True))
+
+    assert "permanently closed" in body
+    assert _tracked() == []
+
+
+def test_a_link_to_something_that_isnt_a_business_is_refused(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, _link_place(types=("park",), primary_type="park"))
+
+    body = _text(_post_link(client, LINK, follow_redirects=True))
+
+    assert "listed as a park" in body
+    assert _tracked() == []
+
+
+def test_a_link_to_an_address_is_refused(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, _link_place(status=None, types=("street_address",)))
+
+    body = _text(_post_link(client, LINK, follow_redirects=True))
+
+    assert "address or area" in body
+
+
+def test_a_temporarily_closed_place_is_offered_with_a_warning(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, _link_place(status="CLOSED_TEMPORARILY"))
+
+    _post_link(client, LINK)
+    body = _text(client.get("/add/confirm"))
+
+    assert "temporarily closed" in body
+
+
+def test_a_temporarily_closed_place_does_not_alert_on_its_first_check(client, monkeypatch):
+    """Rows start as OPERATIONAL, so without the looked-up status the first
+    check would read "temporarily closed" as news and push an alert."""
+    _patch_link_lookup(monkeypatch, _link_place(status="CLOSED_TEMPORARILY"))
+    _post_link(client, LINK)
+    _post_confirm(client, place_id="place-lilia")
+
+    assert _tracked()[0]["business_status"] == "CLOSED_TEMPORARILY"
+
+
+def test_a_link_lookup_with_no_exact_match_says_so(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, None)
+
+    body = _text(_post_link(client, LINK, follow_redirects=True))
+
+    assert "find that exact place" in body
+
+
+def test_a_link_lookup_survives_a_places_failure(client, monkeypatch):
+    _patch_link_lookup(monkeypatch, RuntimeError("Set GOOGLE_PLACES_API_KEY"))
+
+    body = _text(_post_link(client, LINK, follow_redirects=True))
+
+    assert "reach Google Places" in body
+
+
+def test_a_link_to_a_tracked_place_goes_to_the_existing_row(client, monkeypatch):
+    existing_id = _add("Lilia", "place-lilia")
+    _patch_link_lookup(monkeypatch)
+
+    response = _post_link(client, LINK)
+
+    assert response.headers["Location"].endswith(f"/restaurant/{existing_id}")
+
+
+def test_link_lookups_share_the_daily_search_limit(client, monkeypatch):
+    monkeypatch.setenv("DASHBOARD_SEARCHES_PER_DAY", "1")
+    _patch_search(monkeypatch)
+    calls = _patch_link_lookup(monkeypatch)
+
+    _post_add(client, name="Lilia")
+    body = _text(_post_link(client, LINK, follow_redirects=True))
+
+    assert calls == []
+    assert "Daily limit for searches" in body
+
+
+def test_the_link_lookup_rejects_get_and_a_missing_token(client, monkeypatch):
+    calls = _patch_link_lookup(monkeypatch)
+
+    assert client.get("/add/link").status_code == 405
+    assert client.post("/add/link", data={"maps_url": LINK}).status_code == 400
+    assert calls == []
+
+
+def test_index_offers_the_link_form(client):
+    body = _text(client.get("/"))
+
+    assert 'action="/add/link"' in body
+    assert 'name="maps_url"' in body
+
+
 def test_closing_soon_stat_matches_the_badges_on_screen(client):
     """A permanently-closed row keeps its old closing-soon flag, so the stat
     and the badge have to agree about whether that still counts as news --
