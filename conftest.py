@@ -17,7 +17,11 @@ def _isolated_environment(tmp_path, monkeypatch):
     for name in ("DASHBOARD_PASSWORD", "DASHBOARD_PASSWORD_HASH", "DASHBOARD_USERNAME",
                  "DASHBOARD_SIGNUP", "DASHBOARD_SIGNUP_CODE", "DASHBOARD_PROXY_HOPS",
                  "DASHBOARD_COOKIE_SECURE", "DASHBOARD_ACTIONS_PER_MINUTE",
-                 "DASHBOARD_TLS_CERT", "DASHBOARD_TLS_KEY"):
+                 "DASHBOARD_TLS_CERT", "DASHBOARD_TLS_KEY",
+                 # With SMTP set, email_configured() is true and unconfirmed
+                 # test users get held at /verify-email.
+                 "SMTP_HOST", "SMTP_PORT", "SMTP_USER", "SMTP_PASSWORD",
+                 "EMAIL_FROM", "EMAIL_TO"):
         monkeypatch.delenv(name, raising=False)
     # create_app()/configure_logging() must not drop a log file into data/.
     monkeypatch.setenv("LOG_FILE", "off")
